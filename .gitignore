@@ -1,0 +1,11 @@
+build/
+data/
+out/
+*.tsv
+*.db
+__pycache__/
+compile_commands.json
+.vscode/
+.venv/
+venv/
+.DS_Store
