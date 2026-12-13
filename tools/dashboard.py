@@ -2,6 +2,7 @@
 """Build a single-file HTML dashboard for one engine run.
 
     python tools/dashboard.py --out out --db data/market.db
+    python tools/dashboard.py --out out --db data/market.db --png-dir docs/img   # also save each chart as a PNG
 
 Reads out/summary.json, out/latency.csv, out/fills.csv and the run's
 book_snapshots / trades from SQLite, and writes out/dashboard.html with
@@ -30,9 +31,13 @@ MUTED = "#9aa5b1"
 
 def fig_to_b64(fig) -> str:
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=130, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=130, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return base64.b64encode(buf.getvalue()).decode()
+
+
+# Chart file names for --png-dir, in the order the charts are produced.
+CHART_NAMES = ["latency_hist", "latency_stages", "mid_fills", "spread", "pnl"]
 
 
 def style(ax, title):
@@ -136,6 +141,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="out")
     ap.add_argument("--db", default="data/market.db")
+    ap.add_argument("--png-dir", help="also write each chart as a PNG into this directory")
     args = ap.parse_args()
     out = Path(args.out)
 
@@ -146,6 +152,14 @@ def main():
     imgs = latency_charts(lat)
     if Path(args.db).exists() and summary.get("run_id"):
         imgs += market_charts(args.db, summary["run_id"], fills)
+
+    if args.png_dir:
+        png_dir = Path(args.png_dir)
+        png_dir.mkdir(parents=True, exist_ok=True)
+        # market_charts skips the P&L chart when there are no fills, so names stay aligned.
+        for name, b in zip(CHART_NAMES, imgs):
+            (png_dir / f"{name}.png").write_bytes(base64.b64decode(b))
+        print(f"wrote {len(imgs)} PNGs to {png_dir}")
 
     L = summary["latency"]
     s = summary["strategy"]

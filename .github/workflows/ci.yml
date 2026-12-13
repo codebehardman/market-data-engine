@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev
+
+      # -march=native is off so the binary doesn't depend on the runner's CPU.
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMDE_NATIVE=OFF
+
+      - name: Build
+        run: cmake --build build -j 4
+
+      - name: Unit + pipeline tests
+        run: ./build/mde_tests
+
+      - name: Smoke test (synthetic feed, record, replay)
+        run: |
+          mkdir -p data
+          ./build/mde synth --messages 50000 --record data/synth.tsv --db none --quiet
+          ./build/mde replay --file data/synth.tsv --db none --quiet
