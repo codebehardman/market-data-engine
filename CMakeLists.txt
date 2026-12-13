@@ -13,6 +13,8 @@ option(MDE_NATIVE "Compile with -march=native" ON)
 
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
+# CMake 4.x rejects dependencies that declare cmake_minimum_required < 3.5 (e.g. doctest 2.4.11).
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 # --- simdjson (JSON parsing) ---
 FetchContent_Declare(simdjson

@@ -68,6 +68,9 @@ CoinbaseParser::Result CoinbaseParser::parse(std::string_view msg, std::int64_t 
 
   std::string_view channel;
   std::int64_t seq = -1;
+  // Coinbase numbers sequence_num per connection across all channels (heartbeats and
+  // subscriptions included), so non-data messages still have to advance last_seq_.
+  bool skip = false;
   // Fields are read in document order: channel, client_id, timestamp, sequence_num, events.
   ondemand::object root;
   if (doc.get_object().get(root)) {
@@ -81,10 +84,11 @@ CoinbaseParser::Result CoinbaseParser::parse(std::string_view msg, std::int64_t 
     if (field.unescaped_key().get(key)) break;
     if (key == "channel") {
       channel = sv(field.value());  // points into buf_, valid for this call
-      if (channel != "l2_data" && channel != "market_trades") return Result::Ignored;
+      skip = channel != "l2_data" && channel != "market_trades";
     } else if (key == "sequence_num") {
       std::int64_t s;
       if (!field.value().get_int64().get(s)) seq = s;
+      if (skip) break;  // sequence number is all we need from a non-data message
     } else if (key == "type") {
       // {"type":"error","message":...}
       std::string_view t = sv(field.value());
@@ -94,6 +98,7 @@ CoinbaseParser::Result CoinbaseParser::parse(std::string_view msg, std::int64_t 
         return Result::Error;
       }
     } else if (key == "events") {
+      if (skip) break;
       const bool is_l2 = channel == "l2_data";
       ondemand::array events;
       if (field.value().get_array().get(events)) break;
@@ -166,7 +171,7 @@ CoinbaseParser::Result CoinbaseParser::parse(std::string_view msg, std::int64_t 
     if (last_seq_ >= 0 && seq != last_seq_ + 1) ++seq_gaps_;
     last_seq_ = seq;
   }
-  if (out.size() == first) return Result::Ignored;
+  if (skip || out.size() == first) return Result::Ignored;
 
   const std::int64_t t_parsed = now_ns();
   for (std::size_t i = first; i < out.size(); ++i) {
