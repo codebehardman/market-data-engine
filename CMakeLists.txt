@@ -44,6 +44,7 @@ if(MDE_LIVE)
 endif()
 
 find_package(SQLite3 REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
 set(MDE_WARN -Wall -Wextra -Wpedantic)
@@ -61,9 +62,10 @@ add_library(mde_core
   src/store.cpp
   src/engine.cpp
   src/replay_feed.cpp
-  src/synthetic_feed.cpp)
+  src/synthetic_feed.cpp
+  src/recorder.cpp)
 target_include_directories(mde_core PUBLIC include)
-target_link_libraries(mde_core PUBLIC simdjson::simdjson SQLite::SQLite3 Threads::Threads)
+target_link_libraries(mde_core PUBLIC simdjson::simdjson SQLite::SQLite3 ZLIB::ZLIB Threads::Threads)
 target_compile_options(mde_core PRIVATE ${MDE_WARN} ${MDE_OPT})
 
 # --- main binary ---

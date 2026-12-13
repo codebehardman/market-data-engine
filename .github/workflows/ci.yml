@@ -18,7 +18,7 @@ jobs:
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev
 
       # -march=native is off so the binary doesn't depend on the runner's CPU.
       - name: Configure

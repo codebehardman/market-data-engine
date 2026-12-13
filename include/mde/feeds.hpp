@@ -1,6 +1,9 @@
 #pragma once
+#include <condition_variable>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,27 +14,39 @@ namespace mde {
 
 // Appends raw wire messages to a capture file, one per line:
 //   <t_recv_ns>\t<raw json>\n
+// A path ending in ".gz" is gzip-compressed (about 10x smaller for this JSON).
 // The capture can be replayed later through the exact same pipeline.
+//
+// write() runs on the feed thread, so it only appends to a buffer under a mutex.
+// A background thread does the compression and disk I/O: compressing the 4 MB
+// startup snapshot inline would hold up the messages behind it.
 class Recorder {
  public:
-  bool open(const std::string& path) {
-    buf_.resize(1 << 20);  // 1 MB write buffer: one syscall per ~1 MB, not per message
-    f_.rdbuf()->pubsetbuf(buf_.data(), static_cast<std::streamsize>(buf_.size()));
-    f_.open(path, std::ios::out | std::ios::app);
-    return static_cast<bool>(f_);
-  }
-  bool is_open() const { return f_.is_open(); }
-  void write(std::int64_t t_recv, std::string_view msg) {
-    f_ << t_recv << '\t' << msg << '\n';
-    ++n_;
-  }
-  void close() { f_.close(); }
+  Recorder() = default;
+  ~Recorder() { close(); }
+  Recorder(const Recorder&) = delete;
+  Recorder& operator=(const Recorder&) = delete;
+
+  bool open(const std::string& path);
+  bool is_open() const { return open_; }
+  void write(std::int64_t t_recv, std::string_view msg);
+  void close();  // flushes everything and joins the writer thread
   std::uint64_t count() const { return n_; }
 
  private:
-  std::vector<char> buf_;
-  std::ofstream f_;
+  void writer_loop();
+
+  bool open_ = false;
+  bool gz_ = false;
+  void* gzfile_ = nullptr;  // gzFile (kept opaque so zlib.h stays out of this header)
+  std::FILE* plain_ = nullptr;
   std::uint64_t n_ = 0;
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::string pending_;  // filled by write(), swapped out by the writer thread
+  bool stopping_ = false;
+  std::thread writer_;
 };
 
 struct FeedStats {

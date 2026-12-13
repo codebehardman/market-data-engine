@@ -13,8 +13,12 @@
 //   --fee-bps X        taker fee per fill in basis points (default 0)
 //   --pin CPU          (Linux) pin the book thread to a CPU core
 //   --quiet            no periodic stats lines
+//   --fill MODE        paper fills: touch (default, whole clip at the best price) or depth (walk the book)
+//   --clip X           paper order size in BTC (default 0.01)
+//   --latency-ms X     decision -> fill delay for paper orders (default 0)
 //   --idle MODE        book thread when idle: spin (default), block (low CPU), yield
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,7 +60,7 @@ void usage() {
       "  mde live   [--product BTC-USD] [--seconds 60] [--record FILE]\n"
       "  mde replay --file FILE [--realtime] [--speed X]\n"
       "  mde synth  [--messages N] [--record FILE]\n"
-      "options: --out DIR --db FILE|none --no-strategy --enter X --levels N --fee-bps X --pin CPU --quiet --idle yield|spin|block");
+      "options: --out DIR --db FILE|none --no-strategy --enter X --levels N --fee-bps X --clip X --fill touch|depth --latency-ms X --pin CPU --quiet --idle yield|spin|block");
 }
 
 bool parse_args(int argc, char** argv, Args& a) {
@@ -84,6 +88,14 @@ bool parse_args(int argc, char** argv, Args& a) {
     else if (k == "--enter") a.strat.enter = std::atof(next());
     else if (k == "--levels") a.strat.levels = static_cast<std::size_t>(std::atoi(next()));
     else if (k == "--fee-bps") a.strat.fee_bps = std::atof(next());
+    else if (k == "--clip") a.strat.clip = static_cast<Qty>(std::llround(std::atof(next()) * kScale));
+    else if (k == "--latency-ms") a.strat.latency_ns = static_cast<std::int64_t>(std::atof(next()) * 1e6);
+    else if (k == "--fill") {
+      const std::string m = next();
+      if (m == "touch") a.strat.depth_fills = false;
+      else if (m == "depth") a.strat.depth_fills = true;
+      else return false;
+    }
     else if (k == "--pin") a.pin = std::atoi(next());
     else if (k == "--quiet") a.quiet = true;
     else if (k == "--idle") {
@@ -120,6 +132,10 @@ int main(int argc, char** argv) {
   }
   if (a.mode == "replay" && a.file.empty()) {
     std::fprintf(stderr, "replay needs --file\n");
+    return 2;
+  }
+  if (a.mode == "replay" && !fs::exists(a.file)) {
+    std::fprintf(stderr, "capture file not found: %s\n", a.file.c_str());
     return 2;
   }
 #ifndef MDE_HAVE_LIVE
@@ -237,8 +253,10 @@ int main(int argc, char** argv) {
   js << "  },\n  \"strategy\": {\"enabled\": " << (a.strategy ? "true" : "false")
      << ", \"round_trips\": " << s.round_trips() << ", \"winners\": " << s.winners()
      << ", \"net_pnl_usd\": " << s.realized_pnl() << ", \"fees_usd\": " << s.fees_paid()
+     << ", \"slippage_usd\": " << s.slippage()
      << ", \"enter\": " << a.strat.enter << ", \"levels\": " << a.strat.levels
-     << ", \"fee_bps\": " << a.strat.fee_bps << "},\n"
+     << ", \"fee_bps\": " << a.strat.fee_bps << ", \"depth_fills\": " << (a.strat.depth_fills ? "true" : "false")
+     << ", \"latency_ms\": " << a.strat.latency_ns / 1e6 << "},\n"
      << "  \"sqlite\": {\"rows_written\": " << store.rows_written() << ", \"rows_dropped\": " << store.rows_dropped()
      << "}\n}\n";
   std::ofstream(a.out + "/summary.json") << js.str();

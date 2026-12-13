@@ -106,3 +106,33 @@ TEST_CASE("pipeline: blocking idle mode wakes up for every message") {
   }
   std::remove(cap.c_str());
 }
+
+// A ".gz" capture is written compressed by a background thread and replays to
+// the identical book.
+TEST_CASE("pipeline: gzip capture round-trips") {
+  const std::string cap = (std::filesystem::temp_directory_path() / "mde_test_capture.tsv.gz").string();
+  std::remove(cap.c_str());
+  EngineConfig cfg;
+  cfg.quiet = true;
+  Engine live(cfg);
+  live.start();
+  SynthOptions so;
+  so.messages = 20'000;
+  so.record_path = cap;
+  run_synthetic(live, so);
+  live.stop();
+
+  Engine replay(cfg);
+  replay.start();
+  ReplayOptions ro;
+  ro.path = cap;
+  const FeedStats b = run_replay(replay, ro);
+  replay.stop();
+  CHECK(b.messages == 20'000);
+  REQUIRE(live.book().depth(Side::Bid) == replay.book().depth(Side::Bid));
+  REQUIRE(live.book().depth(Side::Ask) == replay.book().depth(Side::Ask));
+  CHECK(live.book().best_bid().price == replay.book().best_bid().price);
+  CHECK(live.book().best_ask().qty == replay.book().best_ask().qty);
+  CHECK(live.strategy().realized_pnl() == doctest::Approx(replay.strategy().realized_pnl()));
+  std::remove(cap.c_str());
+}

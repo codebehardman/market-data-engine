@@ -54,11 +54,14 @@ Build without the live feed (no TLS needed): `cmake -S . -B build -DMDE_LIVE=OFF
 ./build/mde_tests                                       # unit + pipeline tests
 
 # Live: 5 minutes of BTC-USD, saving the raw feed for replay
-./build/mde live --product BTC-USD --seconds 300 --record data/btc.tsv
+./build/mde live --product BTC-USD --seconds 300 --record data/btc.tsv.gz   # .gz = compressed (~12x)
 
 # Backtest on the capture (max speed) or replay it in real time
-./build/mde replay --file data/btc.tsv
-./build/mde replay --file data/btc.tsv --realtime
+./build/mde replay --file data/btc.tsv.gz
+./build/mde replay --file data/btc.tsv.gz --realtime
+
+# Realistic backtest: walk the book for fills, 50 ms order latency, 5 bps taker fee
+./build/mde replay --file data/btc.tsv.gz --fill depth --latency-ms 50 --fee-bps 5
 
 # Offline: synthetic Coinbase-format stream
 ./build/mde synth --messages 1000000
@@ -73,7 +76,7 @@ python tools/dashboard.py --out out --db data/market.db      # -> out/dashboard.
 python tools/ai_report.py --out out --db data/market.db      # -> out/report.md (set ANTHROPIC_API_KEY for the AI version)
 ```
 
-Useful flags: `--enter 0.6` (imbalance threshold), `--levels 5`, `--fee-bps 0`, `--no-strategy`, `--db none`, `--out DIR`, `--pin CPU` (Linux: pin the book thread), `--idle spin|block|yield` (how the book thread waits when idle: `spin` is lowest latency and uses a full core, `block` uses almost no CPU).
+Useful flags: `--enter 0.6` (imbalance threshold), `--levels 5`, `--fee-bps 0`, `--clip 0.01` (order size, BTC), `--fill touch|depth` (paper fills at the best price, or walking the book), `--latency-ms 0` (decision-to-fill delay), `--no-strategy`, `--db none`, `--out DIR`, `--pin CPU` (Linux: pin the book thread), `--idle spin|block|yield` (how the book thread waits when idle: `spin` is lowest latency and uses a full core, `block` uses almost no CPU).
 
 ## Results
 
@@ -134,16 +137,44 @@ The startup message is now mostly JSON parsing (5.9 ms of the 8.4 ms). The book 
 | Max replay throughput (500k synthetic msgs, 1.29M book events) | **~500–550k msgs/s** |
 | Tick-to-book, real-time replay of 50k synthetic msgs, p50 / p99 | 1.1 / 21 µs |
 | Record → replay of the 30-min live capture | Identical result: 415 round trips, same P&L to the cent, in every `--idle` mode |
-| Tests | 16 test cases, 1.28M assertions, all passing; CI on Ubuntu and macOS |
+| Tests | 20 test cases, 1.28M assertions, all passing; CI on Ubuntu and macOS |
 
 Reproduce:
 
 ```bash
-./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live
-./build/mde replay --file data/btc.tsv              # same fills and P&L as the live run
+./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv.gz --out out/live
+./build/mde replay --file data/btc.tsv.gz           # same fills and P&L as the live run
 ./build/bench_queue && ./build/bench_book
 python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img
 ```
+
+## Strategy research
+
+The paper P&L above (+$10 in 30 minutes) looked like a small edge. Testing it against more realistic execution shows that it isn't one. Data: four BTC-USD recordings, about 1.6 hours in total, all from one 12-hour window (Dec 12–13, 2026), with BTC between $47.7k and $48.1k.
+
+**1. The signal is real but tiny.** `tools/signal_study.py` measures how far the mid price moves after each imbalance level:
+
+| Top-5 imbalance | Share of time | Mid move, next 1 s | next 5 s |
+|---|---|---|---|
+| below −0.9 | 30% | −0.12 bps | −0.34 bps |
+| −0.3 to +0.3 | 13% | +0.01 bps | −0.02 bps |
+| above +0.9 | 20% | +0.16 bps | +0.37 bps |
+
+The correlation with the next 1 s and 5 s move is positive in all four recordings (0.07–0.32), but the moves are well under 1 bp. A taker round trip at Coinbase's lowest fee tiers costs around 10 bps.
+
+**2. The paper profit came from the fill model.** `tools/backtest_sweep.py realism` replays every recording with more realistic execution (default strategy, 0.01 BTC orders, no fees):
+
+| Execution | Round trips | Slippage | Net P&L | Per round trip | Recordings positive |
+|---|---|---|---|---|---|
+| Best price, no delay (default) | 960 | – | +$22.91 | +0.50 bps | 4/4 |
+| Best price, 50 ms delay | 933 | – | +$18.97 | +0.42 bps | 4/4 |
+| **Walk the book, 50 ms delay** | 933 | $27.06 | **−$8.09** | −0.18 bps | 1/4 |
+
+Delay costs little. Depth is what kills it: when imbalance is extreme, the side being bought from is thin, and 73% of the time the best price holds less than the 0.01 BTC order. Smaller orders (0.001 BTC) keep about +0.3 bps per round trip, which is still far below any fee.
+
+**3. Tuning doesn't fix it.** `tools/backtest_sweep.py params` searches 20 combinations of entry threshold and depth levels on two recordings, with realistic execution and zero fees. None are profitable. The best one also loses on the two held-out recordings (−$6.46 vs −$6.71 for the default).
+
+**Conclusion:** at retail taker fees, top-of-book imbalance isn't tradeable on BTC-USD. The spread is 1 cent (0.002 bps), so there is almost nothing to capture, and the predicted moves are far smaller than fees. Next steps: longer horizons where moves exceed costs, other signals such as trade flow, less liquid products with wider spreads, and much more data.
 
 ## Design notes
 
@@ -156,7 +187,7 @@ python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img
 
 ## Limitations
 
-- Paper fills are taker fills at the touch with no queue position, partial fills, or market impact. The strategy is a baseline that shows the backtest loop working, not a profitable model: results like the +$10 over 30 minutes above are noise, not an edge.
+- Paper fills are taker fills. By default they assume the whole order trades at the best price with no delay. `--fill depth --latency-ms N` removes both shortcuts, but there is still no market impact, and no maker (passive) orders with queue position. The strategy is a baseline, not a profitable model: see Strategy research.
 - Startup cost: the first L2 snapshot is a 4.3 MB JSON message. Parsing it takes about 6 ms, and that is now most of the startup cost.
 - The default `spin` idle mode keeps one core at 100% for the whole run. Use `--idle block` on a laptop if you care more about battery than about microseconds.
 - The latency measured is in-process (from the moment the WebSocket library hands over a message). It does not include network or kernel time.
