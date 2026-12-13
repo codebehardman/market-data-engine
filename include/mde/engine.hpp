@@ -15,6 +15,14 @@
 
 namespace mde {
 
+// What the book thread does when the ring is empty.
+//   Spin:  busy-poll forever. Default: lowest latency. Uses one full core.
+//   Block: spin briefly, then sleep on an atomic until the feed thread wakes it.
+//          About 1% CPU when idle, but each wake-up adds roughly 15 us on macOS.
+//   Yield: spin briefly, then sched_yield() in a loop. Kept for comparison: it uses
+//          as much CPU as Spin (mostly in the kernel) with a worse tail.
+enum class IdleMode { Yield, Spin, Block };
+
 struct EngineConfig {
   std::size_t ring_capacity = 1 << 16;
   bool strategy = true;
@@ -23,6 +31,7 @@ struct EngineConfig {
   std::int64_t report_interval_ns = 5'000'000'000;  // live stats line every 5 s (0 = off)
   int pin_consumer_cpu = -1;                        // Linux only: pin book thread to a core
   bool quiet = false;
+  IdleMode idle = IdleMode::Spin;
 };
 
 // The pipeline:
@@ -86,6 +95,9 @@ class Engine {
   std::thread th_;
   std::atomic<bool> running_{false};
   std::atomic<bool> producer_done_{false};
+  // IdleMode::Block: producer bumps wake_seq_ after each message and notifies if the consumer sleeps.
+  std::atomic<std::uint32_t> wake_seq_{0};
+  std::atomic<bool> sleeping_{false};
 };
 
 }  // namespace mde

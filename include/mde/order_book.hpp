@@ -26,6 +26,16 @@ class OrderBook {
   // Set quantity at a price; qty == 0 deletes the level.
   void apply(Side side, Px price, Qty qty);
 
+  // Bulk snapshot load. Exchanges send snapshots best price first, which is the
+  // worst order for apply() (every level would be inserted at the front of the
+  // vector: O(n^2) memmove for ~40k levels). Instead, levels are appended
+  // unsorted and sorted once in end_snapshot(). The result is identical to
+  // clear() followed by apply() for each level in order.
+  void begin_snapshot();
+  void add_snapshot_level(Side side, Px price, Qty qty);
+  void end_snapshot();
+  bool loading_snapshot() const { return loading_; }
+
   bool has_bid() const { return !bids_.empty(); }
   bool has_ask() const { return !asks_.empty(); }
   Level best_bid() const { return bids_.back(); }
@@ -51,6 +61,7 @@ class OrderBook {
  private:
   std::vector<Level> bids_;  // ascending price, best bid at back
   std::vector<Level> asks_;  // descending price, best ask at back
+  bool loading_ = false;     // between begin_snapshot() and end_snapshot(): unsorted
 };
 
 // Reference implementation on std::map, kept for correctness tests and

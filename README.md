@@ -73,7 +73,7 @@ python tools/dashboard.py --out out --db data/market.db      # -> out/dashboard.
 python tools/ai_report.py --out out --db data/market.db      # -> out/report.md (set ANTHROPIC_API_KEY for the AI version)
 ```
 
-Useful flags: `--enter 0.6` (imbalance threshold), `--levels 5`, `--fee-bps 0`, `--no-strategy`, `--db none`, `--out DIR`, `--pin CPU` (Linux: pin the book thread).
+Useful flags: `--enter 0.6` (imbalance threshold), `--levels 5`, `--fee-bps 0`, `--no-strategy`, `--db none`, `--out DIR`, `--pin CPU` (Linux: pin the book thread), `--idle spin|block|yield` (how the book thread waits when idle: `spin` is lowest latency and uses a full core, `block` uses almost no CPU).
 
 ## Results
 
@@ -81,23 +81,44 @@ All numbers below were measured on an **Apple M1 MacBook (8 cores, 8 GB, macOS 1
 
 ### Live: 30 minutes of Coinbase BTC-USD
 
-35,232 messages (33,429 book/trade updates), **0 sequence gaps, 0 parse errors, 0 crossed books, no reconnects**, about 39k price levels in the book.
+48,850 messages (47,046 book/trade updates), **0 sequence gaps, 0 parse errors, 0 crossed books, no reconnects**, about 39k price levels in the book. Run with `caffeinate -i -s` so macOS can't sleep mid-run.
 
 ![Tick-to-book latency distribution](docs/img/latency_hist.png)
 
-*The chart includes every message, startup snapshot included, so its p99 is higher than the steady-state table below.*
-
-| Stage (steady state, µs) | p50 | p90 | p99 | p99.9 |
+| Stage (µs, all messages after the startup snapshot) | p50 | p90 | p99 | p99.9 |
 |---|---|---|---|---|
-| Parse (simdjson) | 1.5 | 4.0 | 8.9 | 27 |
-| Ring hand-off | 2.7 | 7.8 | 198 | 7,811 |
-| Book apply | 0.2 | 2.4 | 6.0 | 27 |
-| **Tick-to-book** | **5.7** | **13.5** | **285** | **7,816** |
+| Parse (simdjson) | 1.4 | 3.9 | 9.4 | 30 |
+| Ring hand-off | 0.9 | 4.8 | 13 | 183 |
+| Book apply | 0.1 | 0.8 | 3.8 | 12 |
+| **Tick-to-book** | **3.4** | **10.1** | **26.5** | **358** |
 
-The median stays at 5.4–6.2 µs in every 5-minute window. The tail does not: p99 ranged from 45 µs to 847 µs between windows. Two causes are measured and kept in the data:
+p99 stays between 24 and 31 µs in every 5-minute window. 10 of 47,045 messages (0.02%) took more than 1 ms, at most 10 ms. Almost all of that is the book thread being preempted by macOS, which can't pin a thread to a core.
 
-- **Startup snapshot.** The first message is a 4.3 MB snapshot with about 39k levels. Applying it takes about 130 ms, and the next 10 messages queue behind it. This happens once per connection, so the steady-state table leaves out those first 11 messages.
-- **Scheduler wake-ups.** At about 20 msgs/s the book thread is idle most of the time and backs off with `yield()`. 196 of 33,418 messages (0.6%) waited more than 1 ms (at most 20 ms) for macOS to schedule the thread again, and how often that happens depends on what else the laptop is doing. Parse and book apply, the code's own work, stay under 30 µs at p99.9. That is why nearly all of the tail is in the ring hand-off stage. On Linux, `--pin CPU` on an isolated core with pure busy-polling would remove most of it.
+#### Before and after: two latency fixes
+
+Same machine, same product, two 30-minute live runs. Before: commit `0d2166d`. After: the bulk snapshot load and the `spin` idle mode.
+
+| Live BTC-USD, 30 min | Before | After | Change |
+|---|---|---|---|
+| Startup snapshot message (4.3 MB, ~39k levels) | ~130 ms | **8.4 ms** | 15× faster |
+| Tick-to-book p50 | 5.7 µs | **3.4 µs** | 1.7× |
+| Tick-to-book p99 | 285 µs | **26.5 µs** | 11× |
+| Tick-to-book p99.9 | 7,816 µs | **358 µs** | 22× |
+| Messages slower than 1 ms | 196 (0.59%) | **10 (0.02%)** | 28× fewer |
+| p99 across 5-minute windows | 45–847 µs | **24–31 µs** | stable |
+
+- **Bulk snapshot load.** Coinbase sends snapshots best price first, but the book keeps the best price at the back of each vector. Every one of the ~39k levels was inserted at the front, shifting the whole vector each time, which is O(n²). The book now collects a snapshot's levels, sorts once and dedups. The result is identical to applying them one by one, and a randomized test checks this.
+- **Idle mode (`--idle`).** At 20–30 msgs/s the book thread is idle more than 99% of the time. It used to spin briefly and then call `sched_yield()`. That still used a full core, mostly in the kernel, and macOS sometimes took milliseconds to run the thread again. Pure busy-polling uses the same CPU and removes most of those stalls. Measured on a 5-minute real-time replay of the same capture:
+
+| `--idle` mode | p50 | p99 | p99.9 | > 1 ms | CPU |
+|---|---|---|---|---|---|
+| `yield` (old behaviour) | 11.0 µs | 56 µs | 1,088 µs | 8 | ~1 core |
+| **`spin` (default)** | **5.9 µs** | **24 µs** | **242 µs** | **1** | ~1 core |
+| `block` (sleeps on an atomic) | 20.9 µs | 63 µs | 1,658 µs | 7 | **~1%** |
+
+  `block` is the laptop-friendly option: almost no idle CPU, at about 15 µs extra per wake-up.
+
+The startup message is now mostly JSON parsing (5.9 ms of the 8.4 ms). The book apply takes 0.9 ms.
 
 ![Mid price with paper fills](docs/img/mid_fills.png)
 
@@ -110,15 +131,15 @@ The median stays at 5.4–6.2 µs in every 5-minute window. The tail does not: p
 | SPSC ring vs `std::mutex` + `deque`, flooded throughput | **29–33M vs 5–6M items/s (~5×)** |
 | Hand-off latency, paced (one item every ~2 µs), p50 / p99 | **83 / 125 ns** vs 6.6 / 51 µs |
 | Book update: sorted vector vs `std::map` (2,000 levels/side) | **20 ns vs 42 ns (2.1×)** |
-| Max replay throughput (500k synthetic msgs, 1.29M book events) | **~550k msgs/s** |
-| Tick-to-book, real-time replay of 50k synthetic msgs, p50 / p99 | 3.9 / 29 µs |
-| Record → replay of the 30-min live capture | Identical result: 244 round trips, same P&L to the cent |
-| Tests | 14 test cases, 1.2M assertions, all passing; CI on Ubuntu and macOS |
+| Max replay throughput (500k synthetic msgs, 1.29M book events) | **~500–550k msgs/s** |
+| Tick-to-book, real-time replay of 50k synthetic msgs, p50 / p99 | 1.1 / 21 µs |
+| Record → replay of the 30-min live capture | Identical result: 415 round trips, same P&L to the cent, in every `--idle` mode |
+| Tests | 16 test cases, 1.28M assertions, all passing; CI on Ubuntu and macOS |
 
 Reproduce:
 
 ```bash
-./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live
+caffeinate -i -s ./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live   # macOS: keep awake
 ./build/mde replay --file data/btc.tsv              # same fills and P&L as the live run
 ./build/bench_queue && ./build/bench_book
 python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img
@@ -130,11 +151,13 @@ python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img
 - **Why one ring per stage:** each queue has exactly one producer and one consumer, so it can be wait-free with plain acquire/release atomics. The database is behind its own ring so disk I/O can never stall the book thread; if the store falls behind, rows are dropped and counted rather than blocking.
 - **Why a vector book:** activity is concentrated within a few ticks of the touch, which sits at the end of each vector, so inserts and erases move little memory and the data stays in cache. `std::map` pays a pointer chase and allocation per level.
 - **Market time vs wall time:** every event carries both. Latency uses the steady clock at receive time; the strategy and snapshots use capture time, so a backtest replays identically regardless of machine speed.
+- **Idle waiting:** the book thread busy-polls by default. `sched_yield()` looked cheaper but used the same CPU and was slower, and blocking adds a wake-up on every message. See the `--idle` table above.
 - **Back-pressure:** if the book thread falls behind, the producer spins on a full ring (counted as `full_spins`) instead of dropping market data, so the book never silently diverges.
 
 ## Limitations
 
-- Paper fills are taker fills at the touch with no queue position, partial fills, or market impact. The strategy is a baseline that shows the backtest loop working, not a profitable model: results like the +$5 over 30 minutes above are noise, not an edge.
-- Startup cost: the first L2 snapshot (about 39k levels for BTC-USD) is applied level by level and takes about 130 ms. A bulk load (sort once, assign) would make it much faster.
+- Paper fills are taker fills at the touch with no queue position, partial fills, or market impact. The strategy is a baseline that shows the backtest loop working, not a profitable model: results like the +$10 over 30 minutes above are noise, not an edge.
+- Startup cost: the first L2 snapshot is a 4.3 MB JSON message. Parsing it takes about 6 ms, and that is now most of the startup cost.
+- The default `spin` idle mode keeps one core at 100% for the whole run. Use `--idle block` on a laptop if you care more about battery than about microseconds.
 - The latency measured is in-process (from the moment the WebSocket library hands over a message). It does not include network or kernel time.
 - Coinbase's public feed is JSON over TLS. Real venues use binary protocols (ITCH/SBE) over UDP multicast, where the same ring/book design applies.

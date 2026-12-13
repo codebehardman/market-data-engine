@@ -13,6 +13,7 @@
 //   --fee-bps X        taker fee per fill in basis points (default 0)
 //   --pin CPU          (Linux) pin the book thread to a CPU core
 //   --quiet            no periodic stats lines
+//   --idle MODE        book thread when idle: spin (default), block (low CPU), yield
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,7 @@ struct Args {
   StrategyConfig strat{};
   int pin = -1;
   bool quiet = false;
+  IdleMode idle = IdleMode::Spin;
 };
 
 void usage() {
@@ -54,7 +56,7 @@ void usage() {
       "  mde live   [--product BTC-USD] [--seconds 60] [--record FILE]\n"
       "  mde replay --file FILE [--realtime] [--speed X]\n"
       "  mde synth  [--messages N] [--record FILE]\n"
-      "options: --out DIR --db FILE|none --no-strategy --enter X --levels N --fee-bps X --pin CPU --quiet");
+      "options: --out DIR --db FILE|none --no-strategy --enter X --levels N --fee-bps X --pin CPU --quiet --idle yield|spin|block");
 }
 
 bool parse_args(int argc, char** argv, Args& a) {
@@ -84,6 +86,13 @@ bool parse_args(int argc, char** argv, Args& a) {
     else if (k == "--fee-bps") a.strat.fee_bps = std::atof(next());
     else if (k == "--pin") a.pin = std::atoi(next());
     else if (k == "--quiet") a.quiet = true;
+    else if (k == "--idle") {
+      const std::string m = next();
+      if (m == "yield") a.idle = IdleMode::Yield;
+      else if (m == "spin") a.idle = IdleMode::Spin;
+      else if (m == "block") a.idle = IdleMode::Block;
+      else return false;
+    }
     else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return false;
@@ -135,6 +144,7 @@ int main(int argc, char** argv) {
   cfg.strategy = a.strategy;
   cfg.strat = a.strat;
   cfg.pin_consumer_cpu = a.pin;
+  cfg.idle = a.idle;
   cfg.quiet = a.quiet || a.mode != "live";
   Engine engine(cfg, store.is_open() ? &store : nullptr);
   engine.start();

@@ -7,6 +7,7 @@ namespace mde {
 void OrderBook::clear() {
   bids_.clear();
   asks_.clear();
+  loading_ = false;
 }
 
 namespace {
@@ -46,6 +47,38 @@ inline void apply_side(std::vector<Level>& v, Px price, Qty qty, Better better) 
   v.insert(v.begin() + static_cast<std::ptrdiff_t>(pos), Level{price, qty});
 }
 }  // namespace
+
+void OrderBook::begin_snapshot() {
+  clear();
+  loading_ = true;
+}
+
+void OrderBook::add_snapshot_level(Side side, Px price, Qty qty) {
+  // Zero quantities are kept for now: a later zero for the same price deletes it.
+  (side == Side::Bid ? bids_ : asks_).push_back(Level{price, qty});
+}
+
+namespace {
+// Sort worst-first (best at the back), keep the LAST value seen for each price
+// (stable sort keeps arrival order among equal prices), then drop zero levels.
+template <typename Better>
+void finish_side(std::vector<Level>& v, Better better) {
+  std::stable_sort(v.begin(), v.end(), [&](const Level& a, const Level& b) { return better(b.price, a.price); });
+  std::size_t out = 0;
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    if (out > 0 && v[out - 1].price == v[i].price) v[out - 1].qty = v[i].qty;  // later update wins
+    else v[out++] = v[i];
+  }
+  v.resize(out);
+  std::erase_if(v, [](const Level& l) { return l.qty == 0; });
+}
+}  // namespace
+
+void OrderBook::end_snapshot() {
+  finish_side(bids_, [](Px a, Px b) { return a > b; });
+  finish_side(asks_, [](Px a, Px b) { return a < b; });
+  loading_ = false;
+}
 
 void OrderBook::apply(Side side, Px price, Qty qty) {
   if (side == Side::Bid) {

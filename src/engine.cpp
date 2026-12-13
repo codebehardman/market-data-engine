@@ -6,6 +6,9 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 namespace mde {
 
@@ -28,13 +31,20 @@ void Engine::start() {
       pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
 #endif
+#if defined(__APPLE__)
+    // No core pinning on macOS; the closest lever is QoS, which keeps the thread
+    // on performance cores and ahead of background work.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     consume();
   });
 }
 
 void Engine::stop() {
   if (!th_.joinable()) return;
-  producer_done_.store(true, std::memory_order_release);
+  producer_done_.store(true, std::memory_order_seq_cst);
+  wake_seq_.fetch_add(1, std::memory_order_seq_cst);  // wake a blocked consumer so it can exit
+  wake_seq_.notify_one();
   th_.join();
   running_ = false;
 }
@@ -53,6 +63,11 @@ void Engine::on_message(std::string_view msg, std::int64_t t_recv, std::int64_t 
       ++full_spins_;
       cpu_relax();
     }
+  }
+  if (cfg_.idle == IdleMode::Block) {
+    // seq_cst pairs with the consumer's sleeping_ store + ring re-check, so a wake-up can't be lost.
+    wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst)) wake_seq_.notify_one();
   }
   const std::size_t occ = ring_.size_approx();
   if (occ > max_occ_.load(std::memory_order_relaxed)) max_occ_.store(occ, std::memory_order_relaxed);
@@ -85,10 +100,20 @@ void Engine::consume() {
   while (true) {
     if (!ring_.try_pop(e)) {
       if (producer_done_.load(std::memory_order_acquire) && ring_.size_approx() == 0) break;
-      // Busy-poll briefly for lowest latency, then back off so an idle
-      // market doesn't burn a full core forever.
-      if (++idle < 20'000) cpu_relax();
-      else std::this_thread::yield();
+      // Busy-poll briefly for lowest latency, then back off according to cfg_.idle.
+      if (cfg_.idle == IdleMode::Spin || ++idle < 20'000) {
+        cpu_relax();
+      } else if (cfg_.idle == IdleMode::Yield) {
+        std::this_thread::yield();
+      } else {
+        const std::uint32_t seen = wake_seq_.load(std::memory_order_seq_cst);
+        sleeping_.store(true, std::memory_order_seq_cst);
+        // Re-check after announcing we sleep: anything pushed before the producer
+        // saw sleeping_ == false is visible here, anything after bumps wake_seq_.
+        if (ring_.size_approx() == 0 && !producer_done_.load(std::memory_order_seq_cst))
+          wake_seq_.wait(seen, std::memory_order_seq_cst);
+        sleeping_.store(false, std::memory_order_relaxed);
+      }
       continue;
     }
     idle = 0;
@@ -96,8 +121,11 @@ void Engine::consume() {
     ++events_;
 
     switch (e.type) {
-      case EventType::SnapshotBegin: book_.clear(); break;
-      case EventType::Level: book_.apply(e.side, e.price, e.qty); break;
+      case EventType::SnapshotBegin: book_.begin_snapshot(); break;
+      case EventType::Level:
+        if (book_.loading_snapshot()) book_.add_snapshot_level(e.side, e.price, e.qty);
+        else book_.apply(e.side, e.price, e.qty);
+        break;
       case EventType::Trade:
         ++trades_;
         if (store_) {
@@ -114,6 +142,7 @@ void Engine::consume() {
     }
 
     if (!e.end_of_msg) continue;
+    if (book_.loading_snapshot()) book_.end_snapshot();  // a snapshot ends with its message
 
     // One wire message fully applied: record latency for each stage.
     const std::int64_t t_applied = now_ns();
