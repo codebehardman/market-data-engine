@@ -1,5 +1,7 @@
 # Low-Latency Market Data & Paper-Trading Engine
 
+[![CI](https://github.com/codebehardman/market-data-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/codebehardman/market-data-engine/actions/workflows/ci.yml)
+
 A C++20 engine that streams live Level-2 crypto order-book data from Coinbase over WebSockets, rebuilds the limit order book in memory, measures its own latency at every stage, records everything to SQLite for replay, and runs an order-book-imbalance strategy against a paper broker. The same pipeline runs on live data, on recorded captures (deterministic backtests), and on a synthetic generator for offline testing.
 
 ```
@@ -75,18 +77,52 @@ Useful flags: `--enter 0.6` (imbalance threshold), `--levels 5`, `--fee-bps 0`, 
 
 ## Results
 
-Measured on a shared 2-vCPU cloud VM (noisy neighbours, no core pinning), synthetic Coinbase-format stream. **Re-run on your own machine and with live data before quoting numbers.**
+All numbers below were measured on an **Apple M1 MacBook (8 cores, 8 GB, macOS 15.7)**, Release build, no core pinning. Results on other machines will differ, so re-run before you quote them.
+
+### Live: 30 minutes of Coinbase BTC-USD
+
+35,232 messages (33,429 book/trade updates), **0 sequence gaps, 0 parse errors, 0 crossed books, no reconnects**, about 39k price levels in the book.
+
+![Tick-to-book latency distribution](docs/img/latency_hist.png)
+
+*The chart includes every message, startup snapshot included, so its p99 is higher than the steady-state table below.*
+
+| Stage (steady state, µs) | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|
+| Parse (simdjson) | 1.5 | 4.0 | 8.9 | 27 |
+| Ring hand-off | 2.7 | 7.8 | 198 | 7,811 |
+| Book apply | 0.2 | 2.4 | 6.0 | 27 |
+| **Tick-to-book** | **5.7** | **13.5** | **285** | **7,816** |
+
+The median stays at 5.4–6.2 µs in every 5-minute window. The tail does not: p99 ranged from 45 µs to 847 µs between windows. Two causes are measured and kept in the data:
+
+- **Startup snapshot.** The first message is a 4.3 MB snapshot with about 39k levels. Applying it takes about 130 ms, and the next 10 messages queue behind it. This happens once per connection, so the steady-state table leaves out those first 11 messages.
+- **Scheduler wake-ups.** At about 20 msgs/s the book thread is idle most of the time and backs off with `yield()`. 196 of 33,418 messages (0.6%) waited more than 1 ms (at most 20 ms) for macOS to schedule the thread again, and how often that happens depends on what else the laptop is doing. Parse and book apply, the code's own work, stay under 30 µs at p99.9. That is why nearly all of the tail is in the ring hand-off stage. On Linux, `--pin CPU` on an isolated core with pure busy-polling would remove most of it.
+
+![Mid price with paper fills](docs/img/mid_fills.png)
+
+![Where the time goes, per pipeline stage](docs/img/latency_stages.png)
+
+### Benchmarks and replay
 
 | Measurement | Result |
 |---|---|
-| Tick-to-book latency, real-time replay (50k msgs) | p50 **2.2 µs**, p99 **17 µs** |
-| Stage p50: parse / ring hand-off / book apply | 1.2 µs / 0.5 µs / 0.1 µs |
-| Max replay throughput (500k msgs, 1.29M book events) | **~810k msgs/s** |
-| SPSC ring vs `std::mutex` + `deque`, throughput | ~7–8M vs ~2M items/s (**~4×**) |
-| Hand-off latency p50 (paced, one item every 2 µs) | 0.36 µs vs 1.06 µs |
-| Book update: sorted vector vs `std::map` (2,000 levels/side) | 36 ns vs 60 ns (**1.7×**) |
-| Record → replay | identical final book and identical fills/P&L (tested) |
-| Tests | 13 test cases, 1.2M assertions, all passing |
+| SPSC ring vs `std::mutex` + `deque`, flooded throughput | **29–33M vs 5–6M items/s (~5×)** |
+| Hand-off latency, paced (one item every ~2 µs), p50 / p99 | **83 / 125 ns** vs 6.6 / 51 µs |
+| Book update: sorted vector vs `std::map` (2,000 levels/side) | **20 ns vs 42 ns (2.1×)** |
+| Max replay throughput (500k synthetic msgs, 1.29M book events) | **~550k msgs/s** |
+| Tick-to-book, real-time replay of 50k synthetic msgs, p50 / p99 | 3.9 / 29 µs |
+| Record → replay of the 30-min live capture | Identical result: 244 round trips, same P&L to the cent |
+| Tests | 14 test cases, 1.2M assertions, all passing; CI on Ubuntu and macOS |
+
+Reproduce:
+
+```bash
+./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live
+./build/mde replay --file data/btc.tsv              # same fills and P&L as the live run
+./build/bench_queue && ./build/bench_book
+python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img
+```
 
 ## Design notes
 
@@ -98,6 +134,7 @@ Measured on a shared 2-vCPU cloud VM (noisy neighbours, no core pinning), synthe
 
 ## Limitations
 
-- Paper fills are taker fills at the touch with no queue position, partial fills, or market impact. The strategy is a baseline that shows the backtest loop working, not a profitable model; it usually loses the spread.
+- Paper fills are taker fills at the touch with no queue position, partial fills, or market impact. The strategy is a baseline that shows the backtest loop working, not a profitable model: results like the +$5 over 30 minutes above are noise, not an edge.
+- Startup cost: the first L2 snapshot (about 39k levels for BTC-USD) is applied level by level and takes about 130 ms. A bulk load (sort once, assign) would make it much faster.
 - The latency measured is in-process (from the moment the WebSocket library hands over a message). It does not include network or kernel time.
 - Coinbase's public feed is JSON over TLS. Real venues use binary protocols (ITCH/SBE) over UDP multicast, where the same ring/book design applies.
