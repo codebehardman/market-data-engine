@@ -69,3 +69,20 @@ TEST_CASE("parser: detects sequence gaps") {
   p.parse(kTrades, 2, ev);    // seq 2 -> gap
   CHECK(p.sequence_gaps() == 1);
 }
+
+// Coinbase numbers sequence_num per connection across all channels, so heartbeats and
+// subscription messages consume sequence numbers too. They must not show up as gaps.
+TEST_CASE("parser: ignored channels advance the sequence") {
+  CoinbaseParser p;
+  std::vector<MdEvent> ev;
+  REQUIRE(p.parse(kSnapshot, 1, ev) == CoinbaseParser::Result::Events);  // seq 0
+  CHECK(p.parse(R"({"channel":"heartbeats","client_id":"","timestamp":"2023-02-09T20:32:50.7Z",)"
+                R"("sequence_num":1,"events":[{"current_time":"x","heartbeat_counter":1}]})",
+                2, ev) == CoinbaseParser::Result::Ignored);
+  CHECK(p.sequence_gaps() == 0);
+  // kTrades is seq 2: contiguous after the heartbeat.
+  ev.clear();
+  REQUIRE(p.parse(kTrades, 3, ev) == CoinbaseParser::Result::Events);
+  CHECK(ev.size() == 1);
+  CHECK(p.sequence_gaps() == 0);
+}
