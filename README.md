@@ -19,8 +19,8 @@ A C++20 engine that streams live Level-2 crypto order-book data from Coinbase ov
 | Piece | Where | Notes |
 |---|---|---|
 | Lock-free SPSC ring buffer | `include/mde/spsc_ring.hpp` | Power-of-two capacity, head/tail on separate cache lines, cached opposite index, acquire/release only (no locks, no CAS) |
-| Feed handler | `src/live_feed.cpp` | Coinbase Advanced Trade WS (`level2`, `market_trades`, `heartbeats`), auto-reconnect, optional raw capture |
-| Parser | `src/coinbase_parser.cpp` | simdjson On-Demand, integer fixed-point prices (8 dp), sequence-gap detection |
+| Feed handler | `src/live_feed.cpp` | Coinbase Advanced Trade WS (`level2`, `market_trades`, `heartbeats`), auto-reconnect, optional raw capture; on macOS it stops the Mac sleeping during a run |
+| Parser | `src/coinbase_parser.cpp` | simdjson On-Demand, integer fixed-point prices (8 dp), sequence-gap detection; reconnects (sequence restarting at 0) are counted separately, so replay reports them too |
 | Order book | `src/order_book.cpp` | Sorted contiguous vectors with the best price at the back; short backwards scan then binary search; checked against a `std::map` reference |
 | Latency instrumentation | `src/latency.cpp` | Per message: parse, ring hand-off, book apply, tick-to-book; p50/p90/p99/p99.9/max |
 | Storage | `src/store.cpp` | Separate writer thread fed by its own ring; book snapshots every 100 ms, every trade, all fills, run summary |
@@ -81,7 +81,7 @@ All numbers below were measured on an **Apple M1 MacBook (8 cores, 8 GB, macOS 1
 
 ### Live: 30 minutes of Coinbase BTC-USD
 
-48,850 messages (47,046 book/trade updates), **0 sequence gaps, 0 parse errors, 0 crossed books, no reconnects**, about 39k price levels in the book. Run with `caffeinate -i -s` so macOS can't sleep mid-run.
+48,850 messages (47,046 book/trade updates), **0 sequence gaps, 0 parse errors, 0 crossed books, no reconnects**, about 39k price levels in the book. On macOS, `mde live` keeps the Mac awake for the length of the run, using the same power assertions as `caffeinate -i -s`.
 
 ![Tick-to-book latency distribution](docs/img/latency_hist.png)
 
@@ -96,7 +96,7 @@ p99 stays between 24 and 31 µs in every 5-minute window. 10 of 47,045 messages 
 
 #### Before and after: two latency fixes
 
-Same machine, same product, two 30-minute live runs. Before: commit `0d2166d`. After: the bulk snapshot load and the `spin` idle mode.
+Same machine, same product, two 30-minute live runs. Before: commit `d469f51`. After: the bulk snapshot load and the `spin` idle mode.
 
 | Live BTC-USD, 30 min | Before | After | Change |
 |---|---|---|---|
@@ -139,7 +139,7 @@ The startup message is now mostly JSON parsing (5.9 ms of the 8.4 ms). The book 
 Reproduce:
 
 ```bash
-caffeinate -i -s ./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live   # macOS: keep awake
+./build/mde live --product BTC-USD --seconds 1800 --record data/btc.tsv --out out/live
 ./build/mde replay --file data/btc.tsv              # same fills and P&L as the live run
 ./build/bench_queue && ./build/bench_book
 python tools/dashboard.py --out out/live --db data/market.db --png-dir docs/img

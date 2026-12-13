@@ -168,7 +168,8 @@ CoinbaseParser::Result CoinbaseParser::parse(std::string_view msg, std::int64_t 
   }
 
   if (seq >= 0) {
-    if (last_seq_ >= 0 && seq != last_seq_ + 1) ++seq_gaps_;
+    if (last_seq_ >= 0 && seq == 0) ++reconnects_;  // new connection, numbering restarts
+    else if (last_seq_ >= 0 && seq != last_seq_ + 1) ++seq_gaps_;
     last_seq_ = seq;
   }
   if (skip || out.size() == first) return Result::Ignored;

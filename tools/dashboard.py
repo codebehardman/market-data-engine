@@ -170,7 +170,8 @@ def main():
         ("Parse p50", f"{L['parse']['p50_ns']/1e3:.2f} µs"),
         ("Ring hand-off p50", f"{L['queue']['p50_ns']/1e3:.2f} µs"),
         ("Book apply p50", f"{L['apply']['p50_ns']/1e3:.2f} µs"),
-        ("Sequence gaps / parse errors", f"{summary['sequence_gaps']} / {summary['parse_errors']}"),
+        ("Reconnects / sequence gaps / parse errors",
+         f"{summary.get('reconnects', 0)} / {summary['sequence_gaps']} / {summary['parse_errors']}"),
         ("Ring max occupancy", f"{summary['ring']['max_occupancy']:,} / {summary['ring']['capacity']:,}"),
     ]
     if s["enabled"]:

@@ -74,6 +74,10 @@ if(MDE_LIVE)
   target_sources(mde PRIVATE src/live_feed.cpp)
   target_link_libraries(mde PRIVATE ixwebsocket)
   target_compile_definitions(mde PRIVATE MDE_HAVE_LIVE=1)
+  if(APPLE)
+    # Power assertions that keep the Mac awake during live runs (live_feed.cpp).
+    target_link_libraries(mde PRIVATE "-framework IOKit" "-framework CoreFoundation")
+  endif()
 endif()
 
 # --- tests ---

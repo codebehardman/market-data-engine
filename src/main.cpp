@@ -185,8 +185,9 @@ int main(int argc, char** argv) {
               static_cast<unsigned long long>(engine.messages()), lat.count(),
               static_cast<unsigned long long>(engine.ignored()),
               static_cast<unsigned long long>(engine.events()), secs, rate);
-  std::printf("sequence gaps %llu | parse errors %llu | crossed-book msgs %llu | ring full spins %llu | "
+  std::printf("reconnects %llu | sequence gaps %llu | parse errors %llu | crossed-book msgs %llu | ring full spins %llu | "
               "ring max occupancy %zu/%zu\n",
+              static_cast<unsigned long long>(engine.parser().reconnects()),
               static_cast<unsigned long long>(engine.parser().sequence_gaps()),
               static_cast<unsigned long long>(engine.parser().errors()),
               static_cast<unsigned long long>(engine.crossed_books()),
@@ -222,6 +223,7 @@ int main(int argc, char** argv) {
      << "  \"market_seconds\": " << (engine.last_market_ns() - engine.first_market_ns()) / 1e9 << ",\n"
      << "  \"messages\": " << engine.messages() << ",\n  \"book_messages\": " << lat.count() << ",\n"
      << "  \"events\": " << engine.events() << ",\n  \"messages_per_sec\": " << rate << ",\n"
+     << "  \"reconnects\": " << engine.parser().reconnects() << ",\n"
      << "  \"sequence_gaps\": " << engine.parser().sequence_gaps() << ",\n"
      << "  \"parse_errors\": " << engine.parser().errors() << ",\n"
      << "  \"crossed_book_msgs\": " << engine.crossed_books() << ",\n"

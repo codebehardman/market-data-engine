@@ -10,11 +10,46 @@
 
 #include "mde/feeds.hpp"
 
+#if defined(__APPLE__)
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#endif
+
 namespace mde {
 
 namespace {
 std::atomic<bool> g_stop{false};
 void on_sigint(int) { g_stop = true; }
+
+// Keeps macOS from sleeping for the lifetime of the object, like `caffeinate -i -s`.
+// A sleeping Mac freezes the process, Coinbase drops the connection, and the run
+// ends up with reconnects and a gap in the data. Closing the lid still sleeps it.
+class KeepAwake {
+ public:
+  KeepAwake() {
+#if defined(__APPLE__)
+    const CFStringRef why = CFSTR("mde live feed is recording market data");
+    // Idle sleep (always) and system sleep (honoured on AC power only).
+    ok_ = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn, why,
+                                      &idle_) == kIOReturnSuccess;
+    IOPMAssertionCreateWithName(kIOPMAssertionTypePreventSystemSleep, kIOPMAssertionLevelOn, why, &system_);
+    if (ok_) std::printf("[live] macOS: preventing sleep while running (closing the lid still sleeps)\n");
+#endif
+  }
+  ~KeepAwake() {
+#if defined(__APPLE__)
+    if (idle_) IOPMAssertionRelease(idle_);
+    if (system_) IOPMAssertionRelease(system_);
+#endif
+  }
+  KeepAwake(const KeepAwake&) = delete;
+  KeepAwake& operator=(const KeepAwake&) = delete;
+
+ private:
+#if defined(__APPLE__)
+  IOPMAssertionID idle_ = 0, system_ = 0;
+  bool ok_ = false;
+#endif
+};
 }  // namespace
 
 // Live feed: Coinbase Advanced Trade WebSocket (public market data, no API key).
@@ -22,6 +57,7 @@ void on_sigint(int) { g_stop = true; }
 // therefore the engine's single producer thread.
 FeedStats run_live(Engine& engine, const LiveOptions& opt) {
   FeedStats st;
+  const KeepAwake awake;
   ix::initNetSystem();
   std::signal(SIGINT, on_sigint);
 

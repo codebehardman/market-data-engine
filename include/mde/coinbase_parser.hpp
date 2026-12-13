@@ -25,6 +25,10 @@ class CoinbaseParser {
   Result parse(std::string_view msg, std::int64_t t_recv, std::vector<MdEvent>& out);
 
   std::uint64_t sequence_gaps() const { return seq_gaps_; }
+  // Coinbase restarts sequence_num at 0 on every new connection. A 0 after the
+  // first message is counted here (a reconnect), not as a gap. Because it is
+  // detected from the data, replaying a capture reports the same count.
+  std::uint64_t reconnects() const { return reconnects_; }
   std::uint64_t errors() const { return errors_; }
   const std::string& last_error() const { return last_error_; }
 
@@ -33,6 +37,7 @@ class CoinbaseParser {
   std::string buf_;  // reusable padded copy of the message
   std::int64_t last_seq_ = -1;
   std::uint64_t seq_gaps_ = 0;
+  std::uint64_t reconnects_ = 0;
   std::uint64_t errors_ = 0;
   std::string last_error_;
 };

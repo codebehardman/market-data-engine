@@ -70,6 +70,21 @@ TEST_CASE("parser: detects sequence gaps") {
   CHECK(p.sequence_gaps() == 1);
 }
 
+TEST_CASE("parser: sequence restarting at 0 is a reconnect, not a gap") {
+  CoinbaseParser p;
+  std::vector<MdEvent> ev;
+  p.parse(kSnapshot, 1, ev);  // seq 0
+  p.parse(kUpdate, 2, ev);    // seq 1
+  p.parse(kSnapshot, 3, ev);  // seq 0 again: new connection
+  p.parse(kUpdate, 4, ev);    // seq 1
+  CHECK(p.reconnects() == 1);
+  CHECK(p.sequence_gaps() == 0);
+  p.parse(kTrades, 5, ev);    // seq 2: contiguous
+  p.parse(kTrades, 6, ev);    // seq 2 again: a real gap (not 0, not last + 1)
+  CHECK(p.reconnects() == 1);
+  CHECK(p.sequence_gaps() == 1);
+}
+
 // Coinbase numbers sequence_num per connection across all channels, so heartbeats and
 // subscription messages consume sequence numbers too. They must not show up as gaps.
 TEST_CASE("parser: ignored channels advance the sequence") {
